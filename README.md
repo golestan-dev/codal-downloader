@@ -21,8 +21,10 @@ The download can be paused and resumed, and running it again later fetches only 
 Requires Python 3.9 or newer.
 
 ```bash
-git clone https://github.com/<your-username>/codal-downloader.git
+git clone https://github.com/golestan-dev/codal-downloader.git
 cd codal-downloader
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
