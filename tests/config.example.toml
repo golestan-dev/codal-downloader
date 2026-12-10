@@ -1,0 +1,10 @@
+# Config for testing against the local mock server (tests/mock_codal.py).
+symbol = "فولاد"
+output_dir = "../out"
+workers = 4
+delay = 0
+
+[advanced]
+search_url = "http://127.0.0.1:8765/api/search/v2/q"
+site_url = "http://127.0.0.1:8765/"
+

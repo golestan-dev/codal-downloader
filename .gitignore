@@ -1,5 +1,4 @@
 # downloaded data
-codal_downloads/
 out/
 *.part
 *.log
@@ -10,6 +9,9 @@ __pycache__/
 .venv/
 venv/
 .env
+
+# your personal config (config.example.toml is the committed template)
+config.toml
 
 # editors / OS
 .vscode/

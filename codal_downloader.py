@@ -5,9 +5,12 @@ codal_downloader.py
 Download every Codal (codal.ir) announcement of one symbol, together with all of
 its files (HTML page, PDF, Excel, XBRL and every attachment).
 
-Layout on disk:
+All settings (including the symbol) live in a TOML config file, so no Persian
+text has to be typed in the terminal. See config.example.toml.
 
-    <out>/<symbol>/
+Layout on disk (the output folder defaults to the symbol name):
+
+    <symbol>/
         1402-01-31 - <announcement title> [1234567]/
             letter.html
             pdf.pdf
@@ -24,8 +27,9 @@ Resume / skip logic (no database, only what is on disk):
   * Finished files inside an incomplete folder are not downloaded again.
 
 Usage:
-    pip install requests beautifulsoup4
-    python codal_downloader.py <SYMBOL> [--workers 3] [--out codal_downloads]
+    pip install -r requirements.txt
+    python codal_downloader.py                     # reads ./config.toml
+    python codal_downloader.py -c my_config.toml
 
 Press Ctrl+C at any time to pause; run the same command again to resume.
 """
@@ -53,12 +57,21 @@ try:
     import requests
     from bs4 import BeautifulSoup
 except ImportError:  # pragma: no cover
-    sys.stderr.write("Missing packages. Install them with:\n  pip install requests beautifulsoup4\n")
+    sys.stderr.write("Missing packages. Install them with:\n  pip install -r requirements.txt\n")
     sys.exit(2)
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    try:
+        import tomli as tomllib  # Python 3.9 / 3.10
+    except ModuleNotFoundError:
+        tomllib = None
 
 SEARCH_URL = "https://search.codal.ir/api/search/v2/q"
 SITE_URL = "https://codal.ir/"
 
+DEFAULT_CONFIG = "config.toml"
 INFO_FILE = "_info.json"
 SCAN_MARKER = "_full_scan_complete"
 CHUNK_SIZE = 64 * 1024
@@ -245,22 +258,22 @@ class Stats:
 
 
 class CodalDownloader:
-    def __init__(self, args: argparse.Namespace):
-        self.symbol = args.symbol.strip().translate(ARABIC_TO_PERSIAN)
-        self.symbol_dir = Path(args.out) / sanitize(self.symbol, 50)
-        self.workers = max(1, args.workers)
-        self.retries = max(1, args.retries)
-        self.timeout = (15, args.timeout)
-        self.quick = args.quick
-        self.max_pages = args.max_pages
-        self.main_only = args.main_only
-        self.skip_kinds = {k.strip().lower() for k in (args.skip or "").split(",") if k.strip()}
-        self.search_url = args.search_url
+    def __init__(self, cfg: "Config"):
+        self.symbol = cfg.symbol
+        self.out_dir = cfg.output_dir
+        self.workers = cfg.workers
+        self.retries = cfg.retries
+        self.timeout = (15, cfg.timeout)
+        self.quick = cfg.quick
+        self.max_pages = cfg.max_pages
+        self.main_only = cfg.main_only
+        self.skip_kinds = set(cfg.skip)
+        self.search_url = cfg.search_url
         global SITE_URL
-        SITE_URL = args.site_url
+        SITE_URL = cfg.site_url
 
         self.stop = threading.Event()
-        self.throttle = Throttle(args.delay)
+        self.throttle = Throttle(cfg.delay)
         self.stats = Stats()
         self.total_letters = 0
         self._local = threading.local()
@@ -365,11 +378,21 @@ class CodalDownloader:
     # ---------------- Disk state ---------------- #
     def scan_existing(self) -> None:
         pat = re.compile(r"\[(\d+)\]$")
-        for d in self.symbol_dir.iterdir():
+        for d in self.out_dir.iterdir():
             if d.is_dir():
                 m = pat.search(d.name)
                 if m:
                     self.existing[m.group(1)] = d
+
+    def ensure_gitignore(self) -> None:
+        """Keep downloaded data out of git, even when the output folder is inside a repository."""
+        gi = self.out_dir / ".gitignore"
+        if not gi.exists():
+            try:
+                gi.write_text("# Created by codal_downloader: keep downloaded data out of git.\n*\n",
+                              encoding="utf-8")
+            except OSError as e:
+                log.warning("Could not create .gitignore in the output folder: %s", e)
 
     def is_complete(self, tracing: str) -> bool:
         with self._map_lock:
@@ -503,7 +526,7 @@ class CodalDownloader:
         with self._map_lock:
             folder = self.existing.get(tracing)
             if folder is None:
-                folder = self.symbol_dir / folder_name(letter)
+                folder = self.out_dir / folder_name(letter)
                 self.existing[tracing] = folder
         if (folder / INFO_FILE).exists():
             self.stats.add(skipped=1, processed=1)
@@ -579,10 +602,11 @@ class CodalDownloader:
         return futures
 
     def run(self) -> int:
-        self.symbol_dir.mkdir(parents=True, exist_ok=True)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.ensure_gitignore()
         self.scan_existing()
-        marker = self.symbol_dir / SCAN_MARKER
-        log.info("Output folder: %s", ascii_safe(self.symbol_dir.resolve()))
+        marker = self.out_dir / SCAN_MARKER
+        log.info("Output folder: %s", ascii_safe(self.out_dir.resolve()))
         log.info("Found %d announcement folder(s) already on disk. Workers: %d.", len(self.existing), self.workers)
 
         self.executor = cf.ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="worker")
@@ -604,8 +628,8 @@ class CodalDownloader:
                 total_pages = int(data.get("Page") or 0)
                 self.total_letters = int(data.get("Total") or 0)
                 if not letters:
-                    log.error("No announcements found for this symbol. Check the spelling (use Persian letters, "
-                              "exactly as shown on codal.ir).")
+                    log.error("No announcements found for this symbol. Check the 'symbol' value in the config file "
+                              "(Persian letters, exactly as shown on codal.ir).")
                     exit_code = 1
                     break
                 log.info("Codal reports %d announcement(s) on %d page(s).", self.total_letters, total_pages)
@@ -654,7 +678,7 @@ class CodalDownloader:
     # ---------------- Reporting ---------------- #
     def write_index(self) -> None:
         rows = []
-        for info_path in self.symbol_dir.glob(f"*/{INFO_FILE}"):
+        for info_path in self.out_dir.glob(f"*/{INFO_FILE}"):
             try:
                 info = json.loads(info_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -672,7 +696,7 @@ class CodalDownloader:
                 "unavailable": " | ".join(missing),
             })
         rows.sort(key=lambda r: str(r["published"]).translate(PERSIAN_DIGITS), reverse=True)
-        out = self.symbol_dir / "index.csv"
+        out = self.out_dir / "index.csv"
         try:
             with open(out, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["published"])
@@ -689,27 +713,125 @@ class CodalDownloader:
 
 
 # --------------------------------------------------------------------------- #
+class ConfigError(Exception):
+    pass
+
+
+SKIP_KINDS = ("html", "pdf", "excel", "xbrl", "attachment")
+
+# key: (accepted types, default). A default of None means the key is required.
+CONFIG_KEYS = {
+    "symbol": ((str,), None),
+    "output_dir": ((str,), ""),
+    "workers": ((int,), 3),
+    "delay": ((int, float), 0.5),
+    "retries": ((int,), 10),
+    "timeout": ((int, float), 90),
+    "skip": ((list,), []),
+    "main_only": ((bool,), False),
+    "quick": ((bool,), False),
+    "max_pages": ((int,), 0),
+    "verbose": ((bool,), False),
+}
+ADVANCED_KEYS = {
+    "search_url": ((str,), SEARCH_URL),
+    "site_url": ((str,), SITE_URL),
+}
+
+
+class Config:
+    """Validated settings. Relative paths are resolved against the config file's folder."""
+
+    def __init__(self, path: Path, data: dict):
+        self.path = path
+        values = self._check(data, CONFIG_KEYS, "", allow_tables={"advanced"})
+        advanced = data.get("advanced", {})
+        if not isinstance(advanced, dict):
+            raise ConfigError("'advanced' must be a table: [advanced]")
+        values.update(self._check(advanced, ADVANCED_KEYS, "advanced."))
+
+        self.symbol = values["symbol"].strip().translate(ARABIC_TO_PERSIAN)
+        if not self.symbol:
+            raise ConfigError("'symbol' is empty. Set it to the symbol as shown on codal.ir.")
+        out = values["output_dir"].strip() or sanitize(self.symbol, 50)
+        out_path = Path(out).expanduser()
+        self.output_dir = out_path if out_path.is_absolute() else path.parent / out_path
+
+        self.workers = values["workers"]
+        self.delay = float(values["delay"])
+        self.retries = values["retries"]
+        self.timeout = float(values["timeout"])
+        self.max_pages = values["max_pages"]
+        self.main_only = values["main_only"]
+        self.quick = values["quick"]
+        self.verbose = values["verbose"]
+        self.search_url = values["search_url"]
+        self.site_url = values["site_url"].rstrip("/") + "/"
+
+        if self.workers < 1:
+            raise ConfigError("'workers' must be 1 or more.")
+        if self.retries < 1:
+            raise ConfigError("'retries' must be 1 or more.")
+        if self.delay < 0 or self.timeout <= 0 or self.max_pages < 0:
+            raise ConfigError("'delay' and 'max_pages' must be 0 or more, and 'timeout' must be above 0.")
+        skip = [str(k).strip().lower() for k in values["skip"]]
+        bad = [k for k in skip if k not in SKIP_KINDS]
+        if bad:
+            raise ConfigError(f"Unknown value(s) in 'skip': {', '.join(map(ascii_safe, bad))}. "
+                              f"Allowed: {', '.join(SKIP_KINDS)}.")
+        self.skip = skip
+
+    @staticmethod
+    def _check(data: dict, schema: dict, prefix: str, allow_tables=frozenset()) -> dict:
+        unknown = [k for k in data if k not in schema and k not in allow_tables]
+        if unknown:
+            raise ConfigError(f"Unknown setting(s): {', '.join(prefix + ascii_safe(k) for k in unknown)}. "
+                              f"Allowed: {', '.join(prefix + k for k in schema)}.")
+        out = {}
+        for key, (types, default) in schema.items():
+            if key not in data:
+                if default is None:
+                    raise ConfigError(f"Required setting '{prefix}{key}' is missing.")
+                out[key] = default
+                continue
+            val = data[key]
+            # bool is a subclass of int in Python; don't accept true/false for numbers
+            if not isinstance(val, types) or (isinstance(val, bool) and bool not in types):
+                names = " or ".join({"str": "text in quotes", "int": "a whole number", "float": "a number",
+                                     "bool": "true or false", "list": "a list like [\"html\", \"xbrl\"]"}
+                                    [t.__name__] for t in types)
+                raise ConfigError(f"'{prefix}{key}' must be {names}.")
+            out[key] = val
+        return out
+
+
+def load_config(path_arg: str | None) -> Config:
+    path = Path(path_arg).expanduser() if path_arg else Path.cwd() / DEFAULT_CONFIG
+    path = path.resolve()
+    if not path.is_file():
+        hint = ("" if path_arg else
+                f" No --config was given, so '{DEFAULT_CONFIG}' in the current folder was used.")
+        raise ConfigError(f"Config file not found: {ascii_safe(path)}.{hint} "
+                          "Copy config.example.toml to config.toml and edit it.")
+    if tomllib is None:
+        raise ConfigError("Reading TOML needs Python 3.11+, or on older Python: pip install tomli")
+    try:
+        text = path.read_bytes().decode("utf-8-sig")  # tolerate the BOM Windows editors add
+    except UnicodeDecodeError:
+        raise ConfigError("The config file is not UTF-8. Save it with UTF-8 encoding (needed for Persian text).")
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"The config file is not valid TOML: {ascii_safe(e)}")
+    return Config(path, data)
+
+
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Download all Codal announcements (and their files) for one symbol.")
-    p.add_argument("symbol", help="Symbol in Persian, exactly as on codal.ir (example: فولاد)")
-    p.add_argument("-o", "--out", default="codal_downloads", help="Output root folder (default: codal_downloads)")
-    p.add_argument("-w", "--workers", type=int, default=3,
-                   help="Announcements downloaded in parallel (default: 3). High values trigger Codal's captcha.")
-    p.add_argument("--delay", type=float, default=0.5,
-                   help="Average pause in seconds before each request, per worker (default: 0.5)")
-    p.add_argument("--retries", type=int, default=10,
-                   help="Attempts per request before giving up until the next run (default: 10, ~10 minutes)")
-    p.add_argument("--timeout", type=int, default=90, help="Read timeout in seconds (default: 90)")
-    p.add_argument("--skip", default="",
-                   help="Comma-separated file kinds to skip: html,pdf,excel,xbrl,attachment")
-    p.add_argument("--main-only", action="store_true", help="Exclude announcements of subsidiaries")
-    p.add_argument("--quick", action="store_true",
-                   help="Stop reading the listing at the first page that is already fully on disk "
-                        "(only after one full run has finished)")
-    p.add_argument("--max-pages", type=int, default=0, help="Read at most this many listing pages (0 = all)")
-    p.add_argument("-v", "--verbose", action="store_true", help="More detailed log output")
-    p.add_argument("--search-url", default=SEARCH_URL, help=argparse.SUPPRESS)
-    p.add_argument("--site-url", default=SITE_URL, help=argparse.SUPPRESS)
+    p = argparse.ArgumentParser(
+        description="Download all Codal announcements (and their files) for one symbol. "
+                    "All settings are read from a TOML config file.")
+    p.add_argument("-c", "--config", metavar="FILE",
+                   help=f"Path to the config file (default: {DEFAULT_CONFIG} in the current folder)")
     return p.parse_args(argv)
 
 
@@ -732,8 +854,14 @@ def setup_logging(log_file: Path, verbose: bool) -> None:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    dl = CodalDownloader(args)
-    setup_logging(dl.symbol_dir / "download.log", args.verbose)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as e:
+        sys.stderr.write(f"Config error: {e}\n")
+        return 2
+    dl = CodalDownloader(cfg)
+    setup_logging(dl.out_dir / "download.log", cfg.verbose)
+    log.info("Using config file: %s", ascii_safe(cfg.path))
     log.info("Starting. Press Ctrl+C to pause; run the same command again to resume.")
     try:
         code = dl.run()

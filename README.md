@@ -30,38 +30,59 @@ pip install -r requirements.txt
 
 ## Usage
 
-```bash
-python codal_downloader.py فولاد
-```
+All settings, including the symbol, go in a config file, so you never have to type Persian in the terminal.
 
-Write the symbol in Persian, exactly as it appears on codal.ir.
+1. Copy the example config and edit it in any text editor (save it as UTF-8):
 
-| Option | Default | Description |
+   ```bash
+   cp config.example.toml config.toml        # Windows: copy config.example.toml config.toml
+   ```
+
+   ```toml
+   symbol = "فولاد"     # exactly as shown on codal.ir
+   workers = 3
+   ```
+
+2. Run the script:
+
+   ```bash
+   python codal_downloader.py                  # reads config.toml in the current folder
+   python codal_downloader.py -c other.toml    # or point to any config file
+   ```
+
+`-c` / `--config` is the only command-line option. Keeping one config file per symbol (for example `foolad.toml`, `khodro.toml`) makes it easy to switch between them.
+
+
+### Settings
+
+| Setting | Default | Description |
 |---|---|---|
-| `-o, --out` | `codal_downloads` | Output root folder |
-| `-w, --workers` | `3` | Announcements downloaded in parallel. High values trigger Codal's captcha. |
-| `--delay` | `0.5` | Average pause in seconds before each request, per worker |
-| `--retries` | `10` | Attempts per request before giving up until the next run |
-| `--timeout` | `90` | Read timeout in seconds |
-| `--skip` | | File kinds to skip, comma-separated: `html,pdf,excel,xbrl,attachment` |
-| `--main-only` | off | Exclude announcements of subsidiaries |
-| `--quick` | off | After one full run has finished, stop at the first listing page that is already on disk |
-| `--max-pages` | `0` (all) | Read at most this many listing pages |
-| `-v, --verbose` | off | More detailed logs |
+| `symbol` | required | Symbol in Persian, exactly as shown on codal.ir |
+| `output_dir` | symbol name | Output folder. A relative path is relative to the config file's folder. |
+| `workers` | `3` | Announcements downloaded in parallel. High values trigger Codal's captcha. |
+| `delay` | `0.5` | Average pause in seconds before each request, per worker |
+| `retries` | `10` | Attempts per request before giving up until the next run |
+| `timeout` | `90` | Read timeout in seconds |
+| `skip` | `[]` | File kinds to skip, e.g. `["html", "xbrl"]`. Any of `html`, `pdf`, `excel`, `xbrl`, `attachment` |
+| `main_only` | `false` | Exclude announcements of subsidiaries |
+| `quick` | `false` | After one full run has finished, stop at the first listing page that is already on disk |
+| `max_pages` | `0` (all) | Read at most this many listing pages |
+| `verbose` | `false` | More detailed logs |
+
+Typos and wrong types are reported clearly, for example `Unknown setting(s): worker` or `'workers' must be a whole number`.
 
 ### Output layout
 
 ```
-codal_downloads/
-└── فولاد/
-    ├── 1402-01-31 - <announcement title> [1234567]/
-    │   ├── letter.html
-    │   ├── pdf.pdf
-    │   ├── excel.xls
-    │   ├── attachment_01_<description>.pdf
-    │   └── _info.json          # written last; marks the announcement as complete
-    ├── index.csv
-    └── download.log
+فولاد/                               # output_dir, defaults to the symbol name
+├── 1402-01-31 - <announcement title> [1234567]/
+│   ├── letter.html
+│   ├── pdf.pdf
+│   ├── excel.xls
+│   ├── attachment_01_<description>.pdf
+│   └── _info.json                  # written last; marks the announcement as complete
+├── index.csv
+└── download.log
 ```
 
 ### How resume works

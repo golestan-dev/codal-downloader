@@ -1,0 +1,42 @@
+# Codal Downloader configuration
+# --------------------------------
+# Copy this file to "config.toml" and edit it. Save it as UTF-8 (needed for Persian text).
+# Run:  python codal_downloader.py              (reads ./config.toml)
+#  or:  python codal_downloader.py -c other.toml
+
+# Symbol in Persian, exactly as shown on codal.ir. Required.
+symbol = "غشهداب"
+
+# Where to save the files. Leave empty to use a folder named after the symbol.
+# A relative path is relative to the folder this config file is in.
+output_dir = ""
+
+# Announcements downloaded in parallel. High values trigger Codal's captcha.
+workers = 3
+
+# Average pause in seconds before each request, per worker.
+delay = 0.5
+
+# Attempts per request before giving up until the next run (10 is about 10 minutes).
+retries = 10
+
+# Read timeout in seconds.
+timeout = 90
+
+# File kinds to skip. Any of: "html", "pdf", "excel", "xbrl", "attachment"
+# Example: skip = ["html", "xbrl"]
+skip = []
+
+# true = exclude announcements of subsidiaries.
+main_only = false
+
+# true = after one full run has finished, stop at the first listing page that is
+# already on disk (faster updates). false = check every listing page each run.
+quick = false
+
+# Read at most this many listing pages (0 = all).
+max_pages = 0
+
+# true = more detailed log output.
+verbose = false
+
