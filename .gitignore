@@ -1,0 +1,18 @@
+# downloaded data
+codal_downloads/
+out/
+*.part
+*.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
