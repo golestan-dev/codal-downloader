@@ -11,7 +11,7 @@ text has to be typed in the terminal. See config.example.toml.
 Layout on disk (the output folder defaults to the symbol name):
 
     <symbol>/
-        1402-01-31 - <announcement title> [1234567]/
+        1402-01-31 - [1234567] - <announcement title>/
             letter.html
             pdf.pdf
             excel.xls
@@ -31,6 +31,14 @@ Usage:
     python codal_downloader.py                     # reads ./config.toml
     python codal_downloader.py -c my_config.toml
 
+Modes (set `mode` in the config file):
+  * "download"  - download announcements and all their files. If `ids` is set,
+                  only those announcements (by tracing number) are downloaded.
+  * "metadata"  - download nothing; write <output_dir>/<symbol>.csv listing every
+                  announcement (PublishDate, ID, Code, Title). Rows are saved page by
+                  page; a rerun adds new announcements at the top and resumes an
+                  interrupted listing from the last saved row.
+
 Press Ctrl+C at any time to pause; run the same command again to resume.
 """
 
@@ -46,6 +54,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sys
 import threading
 import time
@@ -120,6 +129,10 @@ class Unavailable(Exception):
     """The server says the file does not exist / cannot be served. Not retried next run."""
 
 
+class ListingError(Exception):
+    """The announcement list could not be read (or is empty)."""
+
+
 class TransientFailure(Exception):
     """Network problem or throttling that did not clear up. Retried on the next run."""
 
@@ -147,13 +160,31 @@ def letter_date(letter: dict) -> str:
     return day.replace("/", "-") if day else "0000-00-00"
 
 
+TITLE_DATE = re.compile(r"([0-9۰-۹٠-٩]{4})\s*/\s*([0-9۰-۹٠-٩]{1,2})\s*/\s*([0-9۰-۹٠-٩]{1,2})")
+FOLDER_ID = re.compile(r"^\S+ - \[(\d+)\]")
+
+
+def normalize_title_dates(title: str) -> str:
+    """'۱۴۰۴/۱۲/۲۹' -> '1404-12-29' (a slash cannot appear in a folder name)."""
+    def fix(m: re.Match) -> str:
+        y, mo, d = (g.translate(PERSIAN_DIGITS) for g in m.groups())
+        return f"{y}-{int(mo):02d}-{int(d):02d}"
+    return TITLE_DATE.sub(fix, title)
+
+
 def folder_name(letter: dict) -> str:
-    title = sanitize(letter.get("Title") or "", TITLE_MAX_LEN)
-    return f"{letter_date(letter)} - {title} [{letter.get('TracingNo')}]"
+    """'1405-06-07 - [1591646] - <title>'"""
+    title = sanitize(normalize_title_dates(letter.get("Title") or ""), TITLE_MAX_LEN)
+    return f"{letter_date(letter)} - [{letter.get('TracingNo')}] - {title}"
 
 
-def backoff(attempt: int, base: float = 2.0, cap: float = 120.0) -> float:
-    return min(cap, base * (2 ** (attempt - 1))) * random.uniform(0.8, 1.2)
+def letter_code_ascii(code: str) -> str:
+    return (code or "").translate(PERSIAN_DIGITS).replace("ن", "N").strip()
+
+
+def backoff(attempt: int, cap: float, base: float = 2.0) -> float:
+    """Exponential wait with jitter, never longer than `cap` seconds."""
+    return min(cap, base * (2 ** (attempt - 1)) * random.uniform(0.8, 1.2))
 
 
 def short_url(url: str) -> str:
@@ -263,9 +294,11 @@ class CodalDownloader:
         self.out_dir = cfg.output_dir
         self.workers = cfg.workers
         self.retries = cfg.retries
+        self.max_wait = cfg.max_retry_wait
         self.timeout = (15, cfg.timeout)
         self.quick = cfg.quick
-        self.max_pages = cfg.max_pages
+        self.mode = cfg.mode
+        self.ids = cfg.ids
         self.main_only = cfg.main_only
         self.skip_kinds = set(cfg.skip)
         self.search_url = cfg.search_url
@@ -311,7 +344,7 @@ class CodalDownloader:
             except requests.RequestException as e:
                 if attempt >= self.retries:
                     raise TransientFailure(f"network error ({e.__class__.__name__}) after {attempt} attempts")
-                wait = backoff(attempt)
+                wait = backoff(attempt, self.max_wait)
                 log.warning("Network error during %s (%s) - attempt %d/%d, retrying in %.0fs. "
                             "Check your internet connection.", what, e.__class__.__name__, attempt, self.retries, wait)
                 self._sleep(wait)
@@ -329,7 +362,7 @@ class CodalDownloader:
                 r.close()
                 if attempt >= self.retries:
                     raise TransientFailure("server keeps refusing requests (rate limit or captcha)")
-                wait = backoff(attempt, base=20, cap=300)
+                wait = backoff(attempt, self.max_wait, base=20)
                 self.throttle.pause_all(wait)
                 log.warning("Server is throttling us during %s (HTTP %s%s). All workers pause for %.0fs. "
                             "If this repeats, lower --workers or raise --delay.",
@@ -340,7 +373,7 @@ class CodalDownloader:
                 server_errors += 1
                 if server_errors >= 3:
                     raise Unavailable(f"HTTP {code} (server error, repeated)")
-                wait = backoff(attempt)
+                wait = backoff(attempt, self.max_wait)
                 log.warning("Server error HTTP %s during %s, retrying in %.0fs.", code, what, wait)
                 self._sleep(wait)
                 continue
@@ -361,7 +394,7 @@ class CodalDownloader:
         raise last
 
     # ---------------- Listing ---------------- #
-    def fetch_page(self, page: int) -> dict:
+    def fetch_page(self, page: int, tracing_no: str | None = None) -> dict:
         params = {
             "Audited": "true", "AuditorRef": "-1", "Category": "-1",
             "Childs": "false" if self.main_only else "true",
@@ -369,18 +402,18 @@ class CodalDownloader:
             "Consolidatable": "true", "IsNotAudited": "false", "Length": "-1",
             "LetterType": "-1", "Mains": "true", "NotAudited": "true",
             "NotConsolidatable": "true", "PageNumber": str(page), "Publisher": "false",
-            "Symbol": self.symbol, "TracingNo": "-1", "search": "true",
+            "Symbol": self.symbol, "TracingNo": tracing_no or "-1", "search": "true",
         }
         headers = {"Accept": "application/json, text/plain, */*", "Origin": SITE_URL.rstrip("/")}
         return self.get(self.search_url, params=params, headers=headers,
-                        expect_json=True, what=f"listing page {page}")
+                        expect_json=True,
+                        what=f"lookup of ID {tracing_no}" if tracing_no else f"listing page {page}")
 
     # ---------------- Disk state ---------------- #
     def scan_existing(self) -> None:
-        pat = re.compile(r"\[(\d+)\]$")
         for d in self.out_dir.iterdir():
             if d.is_dir():
-                m = pat.search(d.name)
+                m = FOLDER_ID.match(d.name)
                 if m:
                     self.existing[m.group(1)] = d
 
@@ -499,7 +532,7 @@ class CodalDownloader:
                             if chunk:
                                 f.write(chunk)
                 except requests.RequestException as e:
-                    wait = backoff(attempt)
+                    wait = backoff(attempt, self.max_wait)
                     log.warning("%s: transfer of %s broke (%s); will resume in %.0fs.",
                                 tag, kind, e.__class__.__name__, wait)
                     self._sleep(wait)
@@ -601,74 +634,290 @@ class CodalDownloader:
             done, futures = cf.wait(futures, timeout=0.5, return_when=cf.FIRST_COMPLETED)
         return futures
 
-    def run(self) -> int:
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.ensure_gitignore()
-        self.scan_existing()
-        marker = self.out_dir / SCAN_MARKER
-        log.info("Output folder: %s", ascii_safe(self.out_dir.resolve()))
-        log.info("Found %d announcement folder(s) already on disk. Workers: %d.", len(self.existing), self.workers)
-
-        self.executor = cf.ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="worker")
-        futures: set = set()
-        seen: set[str] = set()
-        page, total_pages, exit_code = 1, None, 0
-        reached_end = False
-
+    def iter_listing(self, start: int = 1):
+        """Yield (page, total_pages, letters) from page `start` to the end. Raises ListingError."""
+        page, total_pages = start, None
         while True:
             try:
                 data = self.fetch_page(page)
             except (TransientFailure, Unavailable) as e:
-                log.error("Could not load listing page %d: %s. Stopping the listing; run again later to continue.",
-                          page, e)
-                exit_code = 1
-                break
+                raise ListingError(f"Could not load listing page {page}: {e}")
             letters = data.get("Letters") or []
             if total_pages is None:
                 total_pages = int(data.get("Page") or 0)
-                self.total_letters = int(data.get("Total") or 0)
-                if not letters:
-                    log.error("No announcements found for this symbol. Check the 'symbol' value in the config file "
-                              "(Persian letters, exactly as shown on codal.ir).")
-                    exit_code = 1
-                    break
-                log.info("Codal reports %d announcement(s) on %d page(s).", self.total_letters, total_pages)
+                if not self.total_letters:
+                    self.total_letters = int(data.get("Total") or 0)
+                if not letters and start == 1:
+                    raise ListingError("No announcements found for this symbol. Check the 'symbol' value in the "
+                                       "config file (Persian letters, exactly as shown on codal.ir)")
+                log.info("Codal reports %d announcement(s) on %d page(s).", int(data.get("Total") or 0), total_pages)
             if not letters:
-                reached_end = True
-                break
-
-            new = 0
-            for letter in letters:
-                t = str(letter.get("TracingNo"))
-                if t in seen:
-                    continue
-                seen.add(t)
-                if self.is_complete(t):
-                    self.stats.add(skipped=1, processed=1)
-                    continue
-                futures.add(self.executor.submit(self._safe_process, letter))
-                new += 1
-            log.info("Listing page %d/%d: %d announcement(s), %d to download, %d already complete.",
-                     page, total_pages, len(letters), new, len(letters) - new)
-
-            if self.quick and marker.exists() and new == 0:
-                log.info("--quick: this whole page is already on disk and an earlier run finished a full scan, "
-                         "so older pages are skipped.")
-                break
-            if (total_pages and page >= total_pages) or (self.max_pages and page >= self.max_pages):
-                reached_end = bool(total_pages and page >= total_pages)
-                break
+                return
+            yield page, total_pages, letters
+            if total_pages and page >= total_pages:
+                return
             page += 1
-            futures = self._drain(futures, self.workers * 4)  # don't run too far ahead of the downloads
 
+    def submit(self, letter: dict, futures: set) -> bool:
+        """Queue one announcement unless it is already complete. Returns True if queued."""
+        if self.is_complete(str(letter.get("TracingNo"))):
+            self.stats.add(skipped=1, processed=1)
+            return False
+        futures.add(self.executor.submit(self._safe_process, letter))
+        return True
+
+    def run(self) -> int:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.ensure_gitignore()
+        log.info("Output folder: %s", ascii_safe(self.out_dir.resolve()))
+        if self.mode == "metadata":
+            return self.run_metadata()
+
+        self.scan_existing()
+        log.info("Found %d announcement folder(s) already on disk. Workers: %d.", len(self.existing), self.workers)
+        self.executor = cf.ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="worker")
+        futures: set = set()
+        code = self.run_ids(futures) if self.ids else self.run_all(futures)
         self._drain(futures, 0)
         self.executor.shutdown(wait=True)
+        return 1 if self.stats.failed else code
 
-        if self.stats.failed:
-            exit_code = 1
-        if reached_end and not self.stats.failed and exit_code == 0:
+    def run_all(self, futures: set) -> int:
+        marker = self.out_dir / SCAN_MARKER
+        seen: set[str] = set()
+        code, reached_end = 0, False
+        try:
+            for page, total_pages, letters in self.iter_listing():
+                new = 0
+                for letter in letters:
+                    t = str(letter.get("TracingNo"))
+                    if t not in seen:
+                        seen.add(t)
+                        new += self.submit(letter, futures)
+                log.info("Listing page %d/%d: %d announcement(s), %d to download, %d already complete.",
+                         page, total_pages, len(letters), new, len(letters) - new)
+                if self.quick and marker.exists() and new == 0:
+                    log.info("quick = true: this whole page is already on disk and an earlier run finished a "
+                             "full scan, so older pages are skipped.")
+                    break
+                futures = self._drain(futures, self.workers * 4)  # don't run too far ahead of the downloads
+            else:
+                reached_end = True
+        except ListingError as e:
+            log.error("%s. Run again later to continue.", e)
+            code = 1
+        self._drain(futures, 0)
+        if reached_end and code == 0 and not self.stats.failed:
             marker.write_text(datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
-        return exit_code
+        return code
+
+    def run_ids(self, futures: set) -> int:
+        wanted = list(dict.fromkeys(self.ids))
+        self.total_letters = len(wanted)
+        log.info("Downloading %d announcement ID(s) listed in the config file.", len(wanted))
+        missing: list[str] = []
+        for t in wanted:
+            if self.is_complete(t):
+                self.stats.add(skipped=1, processed=1)
+                log.info("ID %s: already complete on disk.", t)
+                continue
+            try:
+                letters = self.fetch_page(1, tracing_no=t).get("Letters") or []
+            except (TransientFailure, Unavailable) as e:
+                log.warning("ID %s: direct lookup failed (%s); will search the full list instead.", t, e)
+                letters = []
+            match = next((x for x in letters if str(x.get("TracingNo")) == t), None)
+            if match:
+                self.submit(match, futures)
+            else:
+                missing.append(t)
+
+        code = 0
+        if missing:
+            log.info("%d ID(s) not found by direct lookup; searching the full announcement list.", len(missing))
+            remaining = set(missing)
+            try:
+                for page, total_pages, letters in self.iter_listing():
+                    for letter in letters:
+                        t = str(letter.get("TracingNo"))
+                        if t in remaining:
+                            remaining.discard(t)
+                            self.submit(letter, futures)
+                    log.info("Listing page %d/%d searched; %d ID(s) still to find.", page, total_pages, len(remaining))
+                    if not remaining:
+                        break
+                    futures = self._drain(futures, self.workers * 4)
+            except ListingError as e:
+                log.error("%s.", e)
+                code = 1
+            for t in sorted(remaining):
+                log.warning("ID %s was not found among this symbol's announcements. Check the 'ids' list.", t)
+                code = 1
+        return code
+
+    # ---------------- Metadata mode ---------------- #
+    @staticmethod
+    def meta_row(letter: dict) -> list[str]:
+        title = re.sub(r"[\r\n]+", " ", letter.get("Title") or "")  # one row = one line
+        return [letter_date(letter), str(letter.get("TracingNo")),
+                letter_code_ascii(letter.get("LetterCode") or ""), title]
+
+    def inspect_csv(self, path: Path):
+        """Return (first_row, last_row, row_count) reading only the edges of the file.
+
+        A half-written last line (from a crash) is cut off first. Rows are counted by
+        counting line breaks, which needs no parsing.
+        """
+        with open(path, "r+b") as f:
+            size = f.seek(0, os.SEEK_END)
+            if size == 0:
+                return None, None, 0
+            f.seek(max(0, size - 65536))
+            tail = f.read()
+            if not tail.endswith(b"\n"):
+                cut = tail.rfind(b"\n")
+                new_size = (size - len(tail) + cut + 1) if cut >= 0 else 0
+                log.warning("The CSV ends with an incomplete row (interrupted write); removing it.")
+                f.truncate(new_size)
+                size = new_size
+                tail = tail[:cut + 1] if cut >= 0 else b""
+            f.seek(0)
+            header = f.readline()
+            first = f.readline()
+            lines = 0
+            f.seek(0)
+            for block in iter(lambda: f.read(1 << 20), b""):
+                lines += block.count(b"\n")
+        parse = lambda raw: next(csv.reader([raw.decode("utf-8-sig").rstrip("\r\n")]), None)
+        if parse(header) != META_FIELDS:
+            raise ValueError("unexpected header")
+        if lines <= 1 or not first:
+            return None, None, 0
+        last = tail.rstrip(b"\r\n").rsplit(b"\n", 1)[-1]
+        return parse(first), parse(last), lines - 1
+
+    def append_rows(self, path: Path, letters: list[dict], written: set) -> int:
+        rows = []
+        for letter in letters:
+            t = str(letter.get("TracingNo"))
+            if t not in written:
+                written.add(t)
+                rows.append(self.meta_row(letter))
+        if rows:
+            with open(path, "a", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerows(rows)
+        return len(rows)
+
+    def start_fresh_csv(self, path: Path) -> None:
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:  # BOM so Excel shows Persian correctly
+            csv.writer(f).writerow(META_FIELDS)
+
+    def prepend_rows(self, path: Path, letters: list[dict]) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", newline="", encoding="utf-8-sig") as out:
+            w = csv.writer(out)
+            w.writerow(META_FIELDS)
+            w.writerows(self.meta_row(x) for x in letters)
+        with open(tmp, "ab") as out, open(path, "rb") as old:
+            old.readline()  # skip the old header
+            shutil.copyfileobj(old, out)
+        os.replace(tmp, path)
+
+    def append_from(self, path: Path, written: set, last_id: str | None, guess_page: int) -> bool:
+        """Append every announcement older than `last_id` (all of them if None).
+
+        Starts at `guess_page`, where `last_id` should be. If it is not there (the
+        list shifted), searches again from page 1. Returns False if never found.
+        """
+        starts = [1] if last_id is None or guess_page <= 1 else [guess_page, 1]
+        for start in starts:
+            found = last_id is None
+            for page, total_pages, letters in self.iter_listing(start):
+                if not found:
+                    ids = [str(x.get("TracingNo")) for x in letters]
+                    if last_id in ids:
+                        found = True
+                        letters = letters[ids.index(last_id) + 1:]
+                        log.info("Found the last saved row on page %d; continuing from there.", page)
+                    elif start != 1:
+                        break  # wrong guess
+                    else:
+                        continue
+                n = self.append_rows(path, letters, written)
+                self.meta_added += n
+                log.info("Listing page %d/%d: %d row(s) added.", page, total_pages, n)
+            if found:
+                return True
+            if start != 1:
+                log.info("The announcement list has shifted; searching for the last saved row from page 1.")
+        return False
+
+    def run_metadata(self) -> int:
+        if self.ids:
+            log.info("'ids' is ignored in metadata mode; every announcement is listed.")
+        path = self.out_dir / f"{sanitize(self.symbol, 50)}.csv"
+        written: set[str] = set()
+        self.meta_added = 0
+        try:
+            first = last = None
+            count = 0
+            if path.exists():
+                try:
+                    first, last, count = self.inspect_csv(path)
+                except (ValueError, OSError, UnicodeDecodeError):
+                    log.warning("The existing CSV has an unexpected format; rebuilding it from scratch.")
+            if not count:
+                log.info("Creating a new metadata CSV.")
+                self.start_fresh_csv(path)
+                self.append_from(path, written, None, 1)
+                return self._meta_done(path, 0)
+
+            log.info("Existing CSV has %d row(s): newest ID %s (%s), oldest ID %s (%s).",
+                     count, first[1], first[0], last[1], last[0])
+
+            # 1) Newer announcements: everything above the newest saved ID.
+            new, page_size, found = [], 0, False
+            for page, total_pages, letters in self.iter_listing():
+                page_size = page_size or len(letters)
+                for x in letters:
+                    if str(x.get("TracingNo")) == first[1]:
+                        found = True
+                        break
+                    new.append(x)
+                if found:
+                    break
+            if not found:
+                log.warning("The newest saved row is no longer in Codal's list; rebuilding the CSV from scratch.")
+                self.start_fresh_csv(path)
+                self.append_from(path, written, None, 1)
+                return self._meta_done(path, 0)
+            if new:
+                self.prepend_rows(path, new)
+                written.update(str(x.get("TracingNo")) for x in new)
+                count += len(new)
+                log.info("%d new announcement(s) since the last run added at the top.", len(new))
+            else:
+                log.info("No new announcements since the last run.")
+
+            # 2) Resume: continue after the oldest saved row. With no gaps it sits at
+            #    position count-1 of the list, so jump straight to that page.
+            guess = (count - 1) // max(page_size, 1) + 1
+            if not self.append_from(path, written, last[1], guess):
+                log.warning("The oldest saved row is no longer in Codal's list; rebuilding the CSV from scratch.")
+                written.clear()
+                self.meta_added = 0
+                self.start_fresh_csv(path)
+                self.append_from(path, written, None, 1)
+            return self._meta_done(path, len(new))
+        except ListingError as e:
+            log.error("%s. Rows saved so far are kept; run again to resume.", e)
+            return 1
+
+    def _meta_done(self, path: Path, prepended: int) -> int:
+        _, _, total = self.inspect_csv(path)
+        log.info("Metadata CSV is complete: %d row(s) (%d new at the top, %d added at the end).",
+                 total, prepended, self.meta_added)
+        return 0
 
     def shutdown_after_interrupt(self) -> None:
         self.stop.set()
@@ -717,20 +966,25 @@ class ConfigError(Exception):
     pass
 
 
+META_FIELDS = ["PublishDate", "ID", "Code", "Title"]
 SKIP_KINDS = ("html", "pdf", "excel", "xbrl", "attachment")
 
 # key: (accepted types, default). A default of None means the key is required.
+MODES = ("download", "metadata")
+
 CONFIG_KEYS = {
     "symbol": ((str,), None),
+    "mode": ((str,), "download"),
+    "ids": ((list,), []),
     "output_dir": ((str,), ""),
     "workers": ((int,), 3),
     "delay": ((int, float), 0.5),
     "retries": ((int,), 10),
+    "max_retry_wait": ((int, float), 60),
     "timeout": ((int, float), 90),
     "skip": ((list,), []),
     "main_only": ((bool,), False),
     "quick": ((bool,), False),
-    "max_pages": ((int,), 0),
     "verbose": ((bool,), False),
 }
 ADVANCED_KEYS = {
@@ -760,8 +1014,19 @@ class Config:
         self.workers = values["workers"]
         self.delay = float(values["delay"])
         self.retries = values["retries"]
+        self.max_retry_wait = float(values["max_retry_wait"])
+        if self.max_retry_wait < 1:
+            raise ConfigError("'max_retry_wait' must be at least 1 (seconds).")
         self.timeout = float(values["timeout"])
-        self.max_pages = values["max_pages"]
+        self.mode = values["mode"].strip().lower()
+        if self.mode not in MODES:
+            raise ConfigError(f"'mode' must be one of: {', '.join(MODES)}.")
+        self.ids = []
+        for v in values["ids"]:
+            if isinstance(v, bool) or not (isinstance(v, int) or (isinstance(v, str) and v.strip().isdigit())):
+                raise ConfigError("'ids' must be a list of announcement IDs (tracing numbers), "
+                                  "for example: ids = [1591646, 1590012]")
+            self.ids.append(str(int(v)))
         self.main_only = values["main_only"]
         self.quick = values["quick"]
         self.verbose = values["verbose"]
@@ -772,8 +1037,8 @@ class Config:
             raise ConfigError("'workers' must be 1 or more.")
         if self.retries < 1:
             raise ConfigError("'retries' must be 1 or more.")
-        if self.delay < 0 or self.timeout <= 0 or self.max_pages < 0:
-            raise ConfigError("'delay' and 'max_pages' must be 0 or more, and 'timeout' must be above 0.")
+        if self.delay < 0 or self.timeout <= 0:
+            raise ConfigError("'delay' must be 0 or more, and 'timeout' must be above 0.")
         skip = [str(k).strip().lower() for k in values["skip"]]
         bad = [k for k in skip if k not in SKIP_KINDS]
         if bad:
@@ -797,8 +1062,9 @@ class Config:
             val = data[key]
             # bool is a subclass of int in Python; don't accept true/false for numbers
             if not isinstance(val, types) or (isinstance(val, bool) and bool not in types):
+                example = {"ids": "[1591646, 1590012]", "skip": '["html", "xbrl"]'}.get(key, "[...]")
                 names = " or ".join({"str": "text in quotes", "int": "a whole number", "float": "a number",
-                                     "bool": "true or false", "list": "a list like [\"html\", \"xbrl\"]"}
+                                     "bool": "true or false", "list": f"a list like {example}"}
                                     [t.__name__] for t in types)
                 raise ConfigError(f"'{prefix}{key}' must be {names}.")
             out[key] = val
@@ -862,6 +1128,8 @@ def main(argv=None) -> int:
     dl = CodalDownloader(cfg)
     setup_logging(dl.out_dir / "download.log", cfg.verbose)
     log.info("Using config file: %s", ascii_safe(cfg.path))
+    log.info("Mode: %s%s", cfg.mode,
+             f" ({len(cfg.ids)} ID(s) from the config)" if cfg.mode == "download" and cfg.ids else "")
     log.info("Starting. Press Ctrl+C to pause; run the same command again to resume.")
     try:
         code = dl.run()
@@ -870,12 +1138,13 @@ def main(argv=None) -> int:
         try:
             dl.shutdown_after_interrupt()
         except KeyboardInterrupt:
-            log.warning("Forced quit. Partial files are kept and will resume next time.")
+            log.warning("Forced quit. Progress is saved and will resume next time.")
             os._exit(130)
-        log.warning("Stopped. Partial files are kept; run the same command again to resume.")
+        log.warning("Stopped. Progress is saved; run the same command again to resume.")
         code = 130
-    dl.write_index()
-    dl.summary()
+    if cfg.mode == "download":
+        dl.write_index()
+        dl.summary()
     return code
 
 

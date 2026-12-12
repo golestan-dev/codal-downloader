@@ -4,13 +4,14 @@ from urllib.parse import urlparse, parse_qs
 
 N = 45
 SLOW = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+IGNORE_TRACING = len(sys.argv) > 3 and sys.argv[3] == "ignore-tracing"  # tests the full-list fallback
 PDF = b"%PDF-1.4\n" + b"x" * 300_000
 fa = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
 def letter(i):
     t = 1000000 + i
     return {"TracingNo": t, "Symbol": "فولاد", "CompanyName": "فولاد مبارکه",
-            "Title": f"گزارش فعالیت ماهانه دوره {i} ماهه منتهی به 1402/{i%12+1:02d}/30 (حسابرسی نشده)",
+            "Title": f"گزارش فعالیت ماهانه دوره {i} ماهه منتهی به 1402/{i%12+1:02d}/30 (حسابرسی نشده)".translate(fa),
             "LetterCode": "ن-30", "SentDateTime": f"1402/01/{i%28+1:02d} 10:00:00".translate(fa),
             "PublishDateTime": f"1402/01/{i%28+1:02d} 10:05:00".translate(fa),
             "HasHtml": True, "Url": f"/Reports/Decision.aspx?LetterSerial=S{i}",
@@ -30,6 +31,10 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path == "/api/search/v2/q":
             p = int(q["PageNumber"][0]); items = [letter(i) for i in range(N, 0, -1)][(p-1)*20:p*20]
+            tr = q.get("TracingNo", ["-1"])[0]
+            if tr != "-1" and not IGNORE_TRACING:
+                items = [letter(i) for i in range(1, N + 1) if str(1000000 + i) == tr]
+                return self.send(200, json.dumps({"Total": len(items), "Page": 1, "Letters": items}).encode(), "application/json")
             return self.send(200, json.dumps({"Total": N, "Page": 3, "Letters": items}).encode(), "application/json")
         if u.path == "/Reports/Decision.aspx":
             return self.send(200, "<html><body>اطلاعیه</body></html>".encode(), "text/html; charset=utf-8")

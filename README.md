@@ -52,6 +52,20 @@ All settings, including the symbol, go in a config file, so you never have to ty
 
 `-c` / `--config` is the only command-line option. Keeping one config file per symbol (for example `foolad.toml`, `khodro.toml`) makes it easy to switch between them.
 
+### Modes
+
+- **`mode = "download"`** (default) downloads announcements with all their files. With `ids = []` it downloads every announcement of the symbol. With a list such as `ids = [1591646, 1590012]` it downloads only those announcements.
+- **`mode = "metadata"`** downloads no files. It writes `<output_dir>/<symbol>.csv` (for example `فولاد/فولاد.csv`) with one row per announcement:
+
+  | PublishDate | ID | Code | Title |
+  |---|---|---|---|
+  | 1405-06-07 | 1591646 | N-10 | (announcement title) |
+
+A handy workflow: run once in `metadata` mode, open the CSV in Excel, copy the IDs you care about into `ids`, then switch to `download` mode.
+
+The ID is Codal's tracing number (شماره پیگیری).
+
+`-c` / `--config` is the only command-line option. Keeping one config file per symbol (for example `foolad.toml`, `khodro.toml`) makes it easy to switch between them.
 
 ### Settings
 
