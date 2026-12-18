@@ -1,3 +1,7 @@
 requests>=2.28
 beautifulsoup4>=4.11
+Pillow>=10.0
 tomli>=2.0; python_version < "3.11"
+# Recommended for ~95%+ first-try CAPTCHA solving (~80-100 MB RAM, CPU-only):
+ddddocr>=1.5
+# For minimal RAM (~25 MB) on 512 MB VPS, skip ddddocr and install system tesseract-ocr instead.

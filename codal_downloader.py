@@ -49,12 +49,16 @@ import concurrent.futures as cf
 import csv
 import glob
 import html as html_lib
+import io
 import json
 import logging
 import os
 import random
 import re
 import shutil
+import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -65,6 +69,8 @@ from urllib.parse import unquote, urljoin, urlparse
 try:
     import requests
     from bs4 import BeautifulSoup
+    from urllib3.connection import HTTPConnection
+    from urllib3.util.ssl_ import create_urllib3_context
 except ImportError:  # pragma: no cover
     sys.stderr.write("Missing packages. Install them with:\n  pip install -r requirements.txt\n")
     sys.exit(2)
@@ -79,6 +85,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 SEARCH_URL = "https://search.codal.ir/api/search/v2/q"
 SITE_URL = "https://codal.ir/"
+CAPTCHA_CLIENT_ID = "ABBS"
 
 DEFAULT_CONFIG = "config.toml"
 INFO_FILE = "_info.json"
@@ -245,6 +252,465 @@ def candidate_urls(link: str, page_url: str | None = None) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def derive_ddos_url(search_url: str, override: str = "") -> str:
+    if override.strip():
+        return override.strip().rstrip("/")
+    p = urlparse(search_url)
+    return f"{p.scheme}://{p.netloc}/api/ddos/v1"
+
+
+# --------------------------------------------------------------------------- #
+# HTTP/1.1 Keep-Alive TCP + TLS reuse
+# --------------------------------------------------------------------------- #
+def _build_socket_options() -> list[tuple[int, int, int]]:
+    opts = list(HTTPConnection.default_socket_options)
+    opts.append((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1))
+    opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30))
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10))
+    if hasattr(socket, "TCP_KEEPCNT"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
+    return opts
+
+
+def _build_shared_ssl_context() -> ssl.SSLContext:
+    """Shared SSLContext so OpenSSL caches TLS session tickets across reconnects/workers."""
+    ctx = create_urllib3_context()
+    ctx.load_default_certs()
+    return ctx
+
+
+class KeepAliveHTTPAdapter(requests.adapters.HTTPAdapter):
+    """HTTP/1.1 adapter tuned for aggressive TCP + TLS connection reuse."""
+
+    def __init__(self, ssl_context: ssl.SSLContext | None = None, **kwargs):
+        self._ssl_context = ssl_context
+        self._socket_options = _build_socket_options()
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["socket_options"] = self._socket_options
+        if self._ssl_context is not None:
+            pool_kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _drain_and_close(resp: requests.Response, max_bytes: int = 65536) -> None:
+    """Drain small unconsumed error bodies so urllib3 returns the TCP/TLS socket to the pool."""
+    try:
+        if not getattr(resp, "_content_consumed", True):
+            cl = resp.headers.get("Content-Length", "")
+            if not cl or (cl.isdigit() and int(cl) <= max_bytes):
+                read = 0
+                for chunk in resp.iter_content(8192):
+                    read += len(chunk)
+                    if read >= max_bytes:
+                        break
+    except Exception:
+        pass
+    finally:
+        resp.close()
+
+
+# --------------------------------------------------------------------------- #
+# Lightweight CAPTCHA OCR solver (VPS-friendly: 512MB-1GB RAM, 1-2 vCPU)
+# --------------------------------------------------------------------------- #
+class CaptchaSolver:
+    """Lazy-loaded local OCR solver for Codal's 7-char alphanumeric JPEGs.
+
+    Backends:
+      * "auto"      - uses ddddocr if installed (~80-100 MB RAM, ~95%+ first-try),
+                      otherwise falls back to tesseract CLI (~25 MB RAM).
+      * "ddddocr"   - requires `pip install ddddocr`.
+      * "tesseract" - requires `tesseract-ocr` binary + `Pillow`.
+      * "off"       - disabled.
+    """
+
+    def __init__(self, mode: str = "auto"):
+        self.mode = mode
+        self._backend: str | None = None
+        self._dddd = None
+        self._tesseract_bin: str | None = None
+        self._init_done = False
+
+    def _ensure_init(self) -> str | None:
+        if self._init_done:
+            return self._backend
+        self._init_done = True
+        if self.mode == "off":
+            return None
+
+        if self.mode in ("auto", "ddddocr"):
+            try:
+                import ddddocr  # type: ignore[import-not-found]
+                ocr = ddddocr.DdddOcr(show_ad=False)
+                if hasattr(ocr, "set_ranges"):
+                    try:
+                        ocr.set_ranges(6)  # uppercase letters + digits
+                    except Exception:
+                        pass
+                self._dddd = ocr
+                self._backend = "ddddocr"
+                log.info("CAPTCHA solver initialized: ddddocr (ONNX).")
+                return self._backend
+            except Exception as e:
+                if self.mode == "ddddocr":
+                    log.error("captcha_solver = 'ddddocr' requested, but ddddocr could not be loaded: %s", e)
+                    return None
+                log.debug("ddddocr unavailable (%s); trying tesseract fallback.", e)
+
+        if self.mode in ("auto", "tesseract"):
+            tbin = shutil.which("tesseract")
+            if tbin:
+                try:
+                    import PIL  # noqa: F401
+                    self._tesseract_bin = tbin
+                    self._backend = "tesseract"
+                    log.info("CAPTCHA solver initialized: tesseract (%s).", tbin)
+                    return self._backend
+                except ImportError:
+                    log.error("tesseract found, but Pillow is missing. Install with: pip install Pillow")
+            elif self.mode == "tesseract":
+                log.error("captcha_solver = 'tesseract' requested, but 'tesseract' binary is not in PATH.")
+
+        if self._backend is None:
+            log.warning("No local CAPTCHA OCR backend available. Install 'ddddocr' (recommended) "
+                        "or 'tesseract-ocr' + 'Pillow' to enable automatic CAPTCHA solving.")
+        return self._backend
+
+    @staticmethod
+    def _clean_text(raw: str) -> str:
+        return "".join(ch for ch in (raw or "").upper() if ("A" <= ch <= "Z") or ("0" <= ch <= "9"))
+
+    @staticmethod
+    def _soft_clean_png(image_bytes: bytes, cutoff: int = 175, scale: int = 2) -> bytes:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            g = im.convert("L")
+            lut = [255 if p >= cutoff else int(p * 255 / cutoff) for p in range(256)]
+            g = g.point(lut, mode="L")
+            bbox = ImageOps.invert(g).getbbox()
+            if bbox:
+                g = g.crop(bbox)
+            g = g.resize((g.width * scale, g.height * scale), Image.BICUBIC)
+            g = ImageOps.expand(g, border=30, fill=255)
+            buf = io.BytesIO()
+            g.save(buf, format="PNG")
+            return buf.getvalue()
+
+    @staticmethod
+    def _hard_thresh_png(image_bytes: bytes, thresh: int = 145, scale: int = 4) -> bytes:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            g = im.convert("L")
+            g = g.resize((g.width * scale, g.height * scale), Image.BICUBIC)
+            bw = g.point(lambda p: 0 if p < thresh else 255, mode="L")
+            bbox = ImageOps.invert(bw).getbbox()
+            if bbox:
+                bw = bw.crop(bbox)
+            bw = ImageOps.expand(bw, border=40, fill=255)
+            buf = io.BytesIO()
+            bw.save(buf, format="PNG")
+            return buf.getvalue()
+
+    def _run_tesseract(self, png_bytes: bytes, psm: int = 7) -> str:
+        assert self._tesseract_bin is not None
+        res = subprocess.run(
+            [
+                self._tesseract_bin, "stdin", "stdout",
+                "--psm", str(psm), "--oem", "1",
+                "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                "-c", "load_system_dawg=0",
+                "-c", "load_freq_dawg=0",
+            ],
+            input=png_bytes,
+            capture_output=True,
+            timeout=10,
+        )
+        return self._clean_text(res.stdout.decode("utf-8", errors="replace"))
+
+    def candidates(self, image_bytes: bytes) -> list[str]:
+        """Return ordered unique OCR candidates (preferring 7-char alphanumeric strings)."""
+        backend = self._ensure_init()
+        if not backend:
+            raise RuntimeError("Critical failure: OCR is not initalized")
+            return []
+
+        raw_preds: list[str] = []
+        if backend == "ddddocr":
+            try:
+                raw = self._dddd.classification(image_bytes)
+                cleaned = self._clean_text(raw)
+
+                log.debug(
+                    "ddddocr raw prediction: %r | cleaned: %r | length: %d",
+                    raw, cleaned, len(cleaned)
+                )
+
+                raw_preds.append(cleaned)
+
+            except Exception as e:
+                log.debug("ddddocr raw pass failed: %s", e)
+            # If raw didn't produce a clean 7-char string, try denoised PNG once
+            if not any(len(p) == 7 for p in raw_preds):
+                try:
+
+                    cleaned = self._soft_clean_png(image_bytes, cutoff=175, scale=2)
+                    raw_preds.append(self._clean_text(self._dddd.classification(cleaned)))
+
+                except Exception as e:
+                    log.debug("ddddocr denoised pass failed: %s", e)
+        elif backend == "tesseract":
+            for prep_fn in (self._soft_clean_png, self._hard_thresh_png):
+                try:
+                    pred = self._run_tesseract(prep_fn(image_bytes), psm=7)
+                    raw_preds.append(pred)
+                except Exception as e:
+                    log.debug("tesseract pass failed: %s", e)
+
+        # Deduplicate while preferring exact 7-char reads, then 6-8 char reads
+        exact7 = list(dict.fromkeys(p for p in raw_preds if len(p) == 7))
+        near = list(dict.fromkeys(p for p in raw_preds if 6 <= len(p) <= 8 and p not in exact7))
+        return exact7 + near
+
+    @property
+    def backend_name(self) -> str:
+        return self._backend or self.mode
+
+
+# --------------------------------------------------------------------------- #
+# Single-flight CAPTCHA coordinator shared by all workers on this machine
+# --------------------------------------------------------------------------- #
+class CaptchaCoordinator:
+    """Ensures only ONE worker solves Codal's IP-based CAPTCHA while all others wait.
+
+    Uses a monotonic `generation` counter so stale in-flight 429 responses that
+    arrive *after* another worker already unblocked the IP do NOT trigger a
+    duplicate solve.
+    """
+
+    def __init__(self, ddos_url: str, origin: str, referer: str, client_id: str,
+                 solver: CaptchaSolver, max_attempts: int = 10, timeout: tuple[float, float] = (15, 30)):
+        self.ddos_url = ddos_url.rstrip("/")
+        self.origin = origin
+        self.referer = referer
+        self.client_id = client_id
+        self.solver = solver
+        self.max_attempts = max_attempts
+        self.timeout = timeout
+
+        self._cond = threading.Condition()
+        self._generation = 0
+        self._solving = False
+        self._waiting = 0
+        self._last_failed_at = 0.0
+        self.solved_count = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.solver.mode != "off"
+
+    def before_request(self, stop: threading.Event) -> int:
+        """Pause if another worker is currently solving a CAPTCHA; return current generation."""
+        with self._cond:
+            while self._solving:
+                if stop.is_set():
+                    raise Interrupted()
+                self._waiting += 1
+                try:
+                    self._cond.wait(timeout=0.5)
+                finally:
+                    self._waiting -= 1
+            if stop.is_set():
+                raise Interrupted()
+            return self._generation
+
+    def solve_if_needed(self, seen_gen: int, session: requests.Session, stop: threading.Event) -> bool:
+        """Coordinate solving for a 429 observed at `seen_gen`.
+
+        Returns True if the IP is now unblocked (either solved by us or by another
+        worker), or False if solving failed / is unavailable.
+        """
+        if not self.enabled:
+            return False
+
+        with self._cond:
+            # Already solved while our request was in flight
+            if self._generation > seen_gen:
+                return True
+
+            # Another worker is already solving: wait for its notification
+            if self._solving:
+                self._waiting += 1
+                try:
+                    while self._solving:
+                        if stop.is_set():
+                            raise Interrupted()
+                        self._cond.wait(timeout=0.5)
+                finally:
+                    self._waiting -= 1
+                if stop.is_set():
+                    raise Interrupted()
+                return self._generation > seen_gen
+
+            # Avoid hammering /begin immediately after a failed solve burst
+            if time.monotonic() - self._last_failed_at < 5.0:
+                return False
+
+            # Claim single-flight solver role
+            self._solving = True
+
+        solved = False
+        try:
+            solved = self._solve_challenge(session, stop)
+        finally:
+            with self._cond:
+                self._solving = False
+                if solved:
+                    self._generation += 1
+                    self.solved_count += 1
+                    if self._waiting:
+                        log.info("Notifying %d waiting worker(s) to resume.", self._waiting)
+                else:
+                    self._last_failed_at = time.monotonic()
+                self._cond.notify_all()
+        return solved
+
+    def _solve_challenge(self, session: requests.Session, stop: threading.Event) -> bool:
+        json_headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json;charset=UTF-8",
+            "Origin": self.origin,
+            "Referer": self.referer,
+        }
+        img_headers = {
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "Referer": self.referer,
+        }
+
+        if self.solver._ensure_init() is None:
+            return False
+
+        log.info("HTTP 429 received; solving Codal CAPTCHA (%s) while other workers pause...",
+                 self.solver.backend_name)
+        t0 = time.monotonic()
+
+        for attempt in range(1, self.max_attempts + 1):
+            if stop.is_set():
+                raise Interrupted()
+
+            # 1) POST /api/ddos/v1/begin
+            try:
+                r_begin = session.post(
+                    f"{self.ddos_url}/begin",
+                    json={"clientId": self.client_id},
+                    headers=json_headers,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as e:
+                log.warning("CAPTCHA /begin network error (attempt %d/%d): %s",
+                            attempt, self.max_attempts, e.__class__.__name__)
+                if stop.wait(min(2.0 * attempt, 10.0)):
+                    raise Interrupted()
+                continue
+
+            try:
+                if r_begin.status_code != 200:
+                    log.warning("CAPTCHA /begin returned HTTP %s (attempt %d/%d).",
+                                r_begin.status_code, attempt, self.max_attempts)
+                    continue
+                token = (r_begin.json() or {}).get("CaptchaToken")
+            except ValueError:
+                log.warning("CAPTCHA /begin returned non-JSON body (attempt %d/%d).",
+                            attempt, self.max_attempts)
+                continue
+            finally:
+                _drain_and_close(r_begin)
+
+            if not token:
+                log.warning("CAPTCHA /begin response missing CaptchaToken (attempt %d/%d).",
+                            attempt, self.max_attempts)
+                continue
+
+            # 2) GET /api/ddos/v1/Captcha/<token>
+            try:
+                r_img = session.get(
+                    f"{self.ddos_url}/Captcha/{token}",
+                    headers=img_headers,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as e:
+                log.warning("CAPTCHA image download error (attempt %d/%d): %s",
+                            attempt, self.max_attempts, e.__class__.__name__)
+                continue
+
+            img_bytes = r_img.content if r_img.status_code == 200 else b""
+            img_status = r_img.status_code
+            _drain_and_close(r_img)
+            if img_status != 200 or not img_bytes:
+                log.warning("CAPTCHA image returned HTTP %s (attempt %d/%d).",
+                            img_status, attempt, self.max_attempts)
+                continue
+
+            img_type = r_img.headers.get("Content-Type", "")
+
+            log.debug(
+                    "CAPTCHA image response: status=%s, type=%s, size=%d bytes, magic=%s",
+                    img_status,
+                    img_type,
+                    len(img_bytes),
+                    img_bytes[:16].hex()
+            )                
+
+            # Save the actual server response for inspection
+            Path("/tmp/codal-captcha-response.bin").write_bytes(img_bytes)
+
+            # 3) Local OCR
+            cands = self.solver.candidates(img_bytes)
+            if not cands:
+                log.debug("CAPTCHA attempt %d/%d: OCR produced no valid 6-8 char candidate; fetching fresh image.",
+                          attempt, self.max_attempts)
+                continue
+
+            # 4) POST /api/ddos/v1/end (try up to 2 distinct candidates on this token)
+            for cand in cands[:2]:
+                if stop.is_set():
+                    raise Interrupted()
+                try:
+                    r_end = session.post(
+                        f"{self.ddos_url}/end",
+                        json={"CaptchaToken": token, "Captchatext": cand},
+                        headers=json_headers,
+                        timeout=self.timeout,
+                    )
+                except requests.RequestException as e:
+                    log.warning("CAPTCHA /end network error (attempt %d/%d): %s",
+                                attempt, self.max_attempts, e.__class__.__name__)
+                    break
+
+                end_status = r_end.status_code
+                _drain_and_close(r_end)
+
+                if 200 <= end_status < 300:
+                    log.info("CAPTCHA solved in %.2fs (attempt %d/%d, code=%s, backend=%s).",
+                             time.monotonic() - t0, attempt, self.max_attempts, cand,
+                             self.solver.backend_name)
+                    return True
+                if end_status == 400:
+                    log.debug("CAPTCHA attempt %d/%d rejected code %r (HTTP 400).",
+                              attempt, self.max_attempts, cand)
+                    continue
+                log.warning("CAPTCHA /end returned unexpected HTTP %s (attempt %d/%d).",
+                            end_status, attempt, self.max_attempts)
+                break
+
+        log.warning("Failed to solve CAPTCHA after %d attempt(s); falling back to pause.",
+                    self.max_attempts)
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # Throttle shared by all workers
 # --------------------------------------------------------------------------- #
@@ -302,6 +768,8 @@ class CodalDownloader:
         self.main_only = cfg.main_only
         self.skip_kinds = set(cfg.skip)
         self.search_url = cfg.search_url
+        self.site_url = cfg.site_url
+        self.user_agent = cfg.user_agent
         global SITE_URL
         SITE_URL = cfg.site_url
 
@@ -310,34 +778,70 @@ class CodalDownloader:
         self.stats = Stats()
         self.total_letters = 0
         self._local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._sessions: list[requests.Session] = []
+        self._ssl_context = _build_shared_ssl_context()
         self._map_lock = threading.Lock()
         self.existing: dict[str, Path] = {}
         self.executor: cf.ThreadPoolExecutor | None = None
+
+        ddos_url = derive_ddos_url(cfg.search_url, cfg.ddos_url)
+        self.captcha = CaptchaCoordinator(
+            ddos_url=ddos_url,
+            origin=cfg.site_url.rstrip("/"),
+            referer=cfg.site_url,
+            client_id=cfg.captcha_client_id,
+            solver=CaptchaSolver(cfg.captcha_solver),
+            max_attempts=cfg.captcha_attempts,
+            timeout=(15, min(30.0, cfg.timeout)),
+        )
 
     # ---------------- HTTP ---------------- #
     def _session(self) -> requests.Session:
         s = getattr(self._local, "session", None)
         if s is None:
             s = requests.Session()
-            s.headers.update({"User-Agent": USER_AGENT, "Referer": SITE_URL, "Accept-Language": "fa,en;q=0.8"})
-            adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4)
+            s.headers.update({
+                "User-Agent": self.user_agent,
+                "Referer": self.site_url,
+                "Accept-Language": "fa,en;q=0.8",
+                "Connection": "keep-alive",
+            })
+            adapter = KeepAliveHTTPAdapter(
+                ssl_context=self._ssl_context,
+                pool_connections=8,
+                pool_maxsize=8,
+            )
             s.mount("https://", adapter)
             s.mount("http://", adapter)
             self._local.session = s
+            with self._sessions_lock:
+                self._sessions.append(s)
         return s
+
+    def close_sessions(self) -> None:
+        with self._sessions_lock:
+            sessions, self._sessions = self._sessions, []
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
 
     def _sleep(self, seconds: float) -> None:
         if self.stop.wait(seconds):
             raise Interrupted()
 
     def get(self, url, *, params=None, headers=None, stream=False, expect_json=False, what="request"):
-        """GET with retries. Returns Response (or parsed JSON when expect_json=True)."""
+        """GET with retries, keep-alive reuse, and coordinated CAPTCHA solving."""
         attempt = 0
         server_errors = 0
+        captcha_reloads = 0
         while True:
             attempt += 1
             if self.stop.is_set():
                 raise Interrupted()
+            gen = self.captcha.before_request(self.stop)
             self.throttle.wait(self.stop)
             try:
                 r = self._session().get(url, params=params, headers=headers, stream=stream, timeout=self.timeout)
@@ -359,17 +863,23 @@ class CodalDownloader:
                 except ValueError:
                     blocked = True  # HTML instead of JSON: usually the captcha / rate-limit page
             if blocked:
-                r.close()
+                _drain_and_close(r)
+                if self.captcha.enabled and captcha_reloads < 5:
+                    if self.captcha.solve_if_needed(gen, self._session(), self.stop):
+                        captcha_reloads += 1
+                        attempt = max(0, attempt - 1)  # don't burn retry budget on solved captcha
+                        self._sleep(random.uniform(0.05, 0.25))  # stagger woken workers
+                        continue
                 if attempt >= self.retries:
                     raise TransientFailure("server keeps refusing requests (rate limit or captcha)")
                 wait = backoff(attempt, self.max_wait, base=20)
                 self.throttle.pause_all(wait)
                 log.warning("Server is throttling us during %s (HTTP %s%s). All workers pause for %.0fs. "
-                            "If this repeats, lower --workers or raise --delay.",
+                            "If this repeats, lower 'workers' or raise 'delay'.",
                             what, code, ", non-JSON reply" if code == 200 else "", wait)
                 continue
             if code >= 500:
-                r.close()
+                _drain_and_close(r)
                 server_errors += 1
                 if server_errors >= 3:
                     raise Unavailable(f"HTTP {code} (server error, repeated)")
@@ -380,7 +890,7 @@ class CodalDownloader:
             if code == 416:
                 return r
             if code >= 400:
-                r.close()
+                _drain_and_close(r)
                 raise Unavailable(f"HTTP {code}")
             return data if expect_json else r
 
@@ -404,7 +914,7 @@ class CodalDownloader:
             "NotConsolidatable": "true", "PageNumber": str(page), "Publisher": "false",
             "Symbol": self.symbol, "TracingNo": tracing_no or "-1", "search": "true",
         }
-        headers = {"Accept": "application/json, text/plain, */*", "Origin": SITE_URL.rstrip("/")}
+        headers = {"Accept": "application/json, text/plain, */*", "Origin": self.site_url.rstrip("/")}
         return self.get(self.search_url, params=params, headers=headers,
                         expect_json=True,
                         what=f"lookup of ID {tracing_no}" if tracing_no else f"listing page {page}")
@@ -503,6 +1013,7 @@ class CodalDownloader:
             result["url"] = r.url
             with r:
                 if r.status_code == 416:
+                    _drain_and_close(r)
                     part.unlink(missing_ok=True)
                     continue
                 if offset and r.status_code == 206:
@@ -522,6 +1033,7 @@ class CodalDownloader:
                 ext, original = (".html", None) if kind == "html" else guess_extension(r)
                 ctype = r.headers.get("Content-Type", "").lower()
                 if kind == "pdf" and "text/html" in ctype:
+                    _drain_and_close(r)
                     raise Unavailable("server returned a web page instead of the PDF")
 
                 try:
@@ -670,17 +1182,20 @@ class CodalDownloader:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.ensure_gitignore()
         log.info("Output folder: %s", ascii_safe(self.out_dir.resolve()))
-        if self.mode == "metadata":
-            return self.run_metadata()
+        try:
+            if self.mode == "metadata":
+                return self.run_metadata()
 
-        self.scan_existing()
-        log.info("Found %d announcement folder(s) already on disk. Workers: %d.", len(self.existing), self.workers)
-        self.executor = cf.ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="worker")
-        futures: set = set()
-        code = self.run_ids(futures) if self.ids else self.run_all(futures)
-        self._drain(futures, 0)
-        self.executor.shutdown(wait=True)
-        return 1 if self.stats.failed else code
+            self.scan_existing()
+            log.info("Found %d announcement folder(s) already on disk. Workers: %d.", len(self.existing), self.workers)
+            self.executor = cf.ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="worker")
+            futures: set = set()
+            code = self.run_ids(futures) if self.ids else self.run_all(futures)
+            self._drain(futures, 0)
+            self.executor.shutdown(wait=True)
+            return 1 if self.stats.failed else code
+        finally:
+            self.close_sessions()
 
     def run_all(self, futures: set) -> int:
         marker = self.out_dir / SCAN_MARKER
@@ -921,8 +1436,11 @@ class CodalDownloader:
 
     def shutdown_after_interrupt(self) -> None:
         self.stop.set()
+        with self.captcha._cond:
+            self.captcha._cond.notify_all()
         if self.executor:
             self.executor.shutdown(wait=True, cancel_futures=True)
+        self.close_sessions()
 
     # ---------------- Reporting ---------------- #
     def write_index(self) -> None:
@@ -957,8 +1475,9 @@ class CodalDownloader:
 
     def summary(self) -> None:
         s = self.stats
-        log.info("Summary: %d downloaded now (%d files), %d already complete, %d incomplete, %d file(s) unavailable.",
-                 s.downloaded, s.files, s.skipped, s.failed, s.unavailable)
+        log.info("Summary: %d downloaded now (%d files), %d already complete, %d incomplete, "
+                 "%d file(s) unavailable, %d captcha(s) solved.",
+                 s.downloaded, s.files, s.skipped, s.failed, s.unavailable, self.captcha.solved_count)
 
 
 # --------------------------------------------------------------------------- #
@@ -968,10 +1487,10 @@ class ConfigError(Exception):
 
 META_FIELDS = ["PublishDate", "ID", "Code", "Title"]
 SKIP_KINDS = ("html", "pdf", "excel", "xbrl", "attachment")
+MODES = ("download", "metadata")
+CAPTCHA_SOLVERS = ("auto", "ddddocr", "tesseract", "off")
 
 # key: (accepted types, default). A default of None means the key is required.
-MODES = ("download", "metadata")
-
 CONFIG_KEYS = {
     "symbol": ((str,), None),
     "mode": ((str,), "download"),
@@ -982,6 +1501,9 @@ CONFIG_KEYS = {
     "retries": ((int,), 10),
     "max_retry_wait": ((int, float), 60),
     "timeout": ((int, float), 90),
+    "user_agent": ((str,), USER_AGENT),
+    "captcha_solver": ((str,), "auto"),
+    "captcha_attempts": ((int,), 10),
     "skip": ((list,), []),
     "main_only": ((bool,), False),
     "quick": ((bool,), False),
@@ -990,6 +1512,8 @@ CONFIG_KEYS = {
 ADVANCED_KEYS = {
     "search_url": ((str,), SEARCH_URL),
     "site_url": ((str,), SITE_URL),
+    "ddos_url": ((str,), ""),
+    "captcha_client_id": ((str,), CAPTCHA_CLIENT_ID),
 }
 
 
@@ -1018,6 +1542,14 @@ class Config:
         if self.max_retry_wait < 1:
             raise ConfigError("'max_retry_wait' must be at least 1 (seconds).")
         self.timeout = float(values["timeout"])
+        self.user_agent = values["user_agent"].strip() or USER_AGENT
+        self.captcha_solver = values["captcha_solver"].strip().lower()
+        if self.captcha_solver not in CAPTCHA_SOLVERS:
+            raise ConfigError(f"'captcha_solver' must be one of: {', '.join(CAPTCHA_SOLVERS)}.")
+        self.captcha_attempts = values["captcha_attempts"]
+        if self.captcha_attempts < 1:
+            raise ConfigError("'captcha_attempts' must be 1 or more.")
+
         self.mode = values["mode"].strip().lower()
         if self.mode not in MODES:
             raise ConfigError(f"'mode' must be one of: {', '.join(MODES)}.")
@@ -1032,6 +1564,8 @@ class Config:
         self.verbose = values["verbose"]
         self.search_url = values["search_url"]
         self.site_url = values["site_url"].rstrip("/") + "/"
+        self.ddos_url = values["ddos_url"].strip()
+        self.captcha_client_id = values["captcha_client_id"].strip() or CAPTCHA_CLIENT_ID
 
         if self.workers < 1:
             raise ConfigError("'workers' must be 1 or more.")

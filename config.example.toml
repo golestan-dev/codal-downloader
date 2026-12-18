@@ -39,6 +39,21 @@ max_retry_wait = 60
 # Read timeout in seconds.
 timeout = 90
 
+# HTTP User-Agent sent on all requests (search, file downloads, and CAPTCHA API).
+# Leave empty to use the built-in browser User-Agent.
+user_agent = ""
+
+# Automatic CAPTCHA solver when Codal returns HTTP 429:
+#   "auto"      - uses ddddocr if installed (~80-100 MB RAM, highest accuracy),
+#                 otherwise falls back to tesseract CLI (~25 MB RAM).
+#   "ddddocr"   - force ddddocr (pip install ddddocr).
+#   "tesseract" - force tesseract-ocr binary + Pillow.
+#   "off"       - disable auto-solving; fall back to global pause/backoff.
+captcha_solver = "auto"
+
+# Maximum CAPTCHA challenge rounds before falling back to exponential backoff.
+captcha_attempts = 10
+
 # File kinds to skip. Any of: "html", "pdf", "excel", "xbrl", "attachment"
 # Example: skip = ["html", "xbrl"]
 skip = []
